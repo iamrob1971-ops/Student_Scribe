@@ -2777,6 +2777,8 @@ function renderStudyGuide() {
 /* Question sets: each lecture keeps every set it has had. Set 1 is the original quiz.
    New sets made together share a batchId, so the selector can offer them as one drill. */
 let drillSetChoice = 'newest'; // 'newest' | 'original' | a batchId
+let drillShuffle = null; // transient per-run presentation; never mutate saved question sets
+let drillGenerating = false;
 
 function getLectureSets(l) {
   if (Array.isArray(l.quizSets) && l.quizSets.length) return l.quizSets;
@@ -2851,11 +2853,58 @@ function getQuizSet() {
   }
   if (quizRetryIds && quizRetryIds.length) {
     const filtered = questions.filter(item => quizRetryIds.includes(item.id));
-    return filtered.length ? filtered : questions;
+    questions = filtered.length ? filtered : questions;
+  }
+  if (drillShuffle && drillShuffle.scope === drillScopeKey(questions)) {
+    const byId = new Map(questions.map(q => [q.id, q]));
+    return drillShuffle.order.map(id => {
+      const q = byId.get(id), order = drillShuffle.options[id];
+      return { ...q, options: order.map(i => q.options[i]), correct: order.indexOf(q.correct) };
+    });
   }
   return questions;
 }
 
+function drillScopeKey(questions) {
+  return JSON.stringify([getStudentId(), activeClassCode, drillSetChoice,
+    questions.map(q => [q.id, q.q, q.options, q.correct])]);
+}
+function changedOrder(arr) {
+  const next = fisherYates(arr);
+  if (next.length > 1 && next.every((v,i) => v === arr[i])) next.push(next.shift());
+  return next;
+}
+function reshuffleDrill() {
+  if (drillGenerating) return;
+  if (quizIndex < getQuizSet().length && Object.keys(quizAnswers).length &&
+      !confirm('Start this question set over with shuffled questions and answer choices? Current answers will be cleared. Saved misses and chats stay.')) return;
+  // Capture current displayed order, then derive permutations against canonical data.
+  const previous = getQuizSet();
+  const retry = quizRetryIds ? quizRetryIds.slice() : null;
+  drillShuffle = null;
+  const base = getQuizSet();
+  if (!base.length) return;
+  const old = new Map(previous.map(q => [q.id, q]));
+  const order = changedOrder(previous.map(q => q.id));
+  const options = Object.create(null);
+  base.forEach(q => {
+    const prior = old.get(q.id);
+    const priorOrder = prior ? prior.options.map(v => q.options.indexOf(v)) : q.options.map((_,i)=>i);
+    let shuffled = changedOrder(priorOrder);
+    // Move the correct option to a different position when possible.
+    if (shuffled.length > 1 && shuffled.indexOf(q.correct) === priorOrder.indexOf(q.correct)) {
+      const i = shuffled.indexOf(q.correct), j = (i + 1 + Math.floor(Math.random() * (shuffled.length - 1))) % shuffled.length;
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    options[q.id] = shuffled;
+  });
+  const scope = drillScopeKey(base);
+  resetQuiz(retry);
+  drillShuffle = {scope, order, options};
+  drillFreshSince = new Date().toISOString();
+  renderQuiz();
+  showToast('Questions and answer choices reshuffled. No AI call needed.');
+}
 function drillSetOptions() {
   const lectures = getSelectedLectures();
   const batches = new Map();
@@ -2889,6 +2938,7 @@ function resetQuiz(retryIds) {
   quizMissed = [];
   quizAnswers = {};
   quizRetryIds = retryIds || null;
+  drillShuffle = null;
 }
  
 function sourceLabelFor(lecture, sourceId) {
@@ -2936,17 +2986,19 @@ function renderQuiz() {
           <button class="btn ${missed.length ? 'alt' : ''}" id="retryQuizBtn">Retake full drill</button>
         </div>
         <div class="chips" style="justify-content:center;margin-top:6px">
-          <button class="btn" id="newSetBtn">🔄 New question set</button>
+          <button class="btn alt" id="shuffleDrillBtn">🔀 Reshuffle</button>
+          <button class="btn" id="newSetBtn" ${drillGenerating ? 'disabled' : ''}>🔄 Regenerate test</button>
           <button class="btn alt" id="reviewQsBtn">← Review questions</button>
         </div>
         <div class="chips" style="justify-content:center;margin-top:6px">
           <button class="btn alt" data-print="results">🖨 Print results</button>
           <button class="btn alt" data-print="blank">🖨 Print blank test</button>
         </div>
-        <p style="font-size:13px;color:var(--mut);margin:8px 0 0">New question set: same material, different questions, aimed at what you missed.</p>
+        <p style="font-size:13px;color:var(--mut);margin:8px 0 0">Reshuffle: same questions, new order and answer positions. Regenerate: new questions and variations on the same material.</p>
       </div>
     `;
     document.getElementById('newSetBtn').onclick = generateNewQuestionSet;
+    document.getElementById('shuffleDrillBtn').onclick = reshuffleDrill;
     document.getElementById('reviewQsBtn').onclick = () => { quizIndex = set.length - 1; renderQuiz(); };
     document.getElementById('retryQuizBtn').onclick = () => { drillFreshSince = new Date().toISOString(); resetQuiz(); renderQuiz(); };
     const rm = document.getElementById('retryMissedBtn');
@@ -2967,6 +3019,8 @@ function renderQuiz() {
           <b>${quizRetryIds ? 'Retry' : 'Self-Test'} Question ${quizIndex + 1} of ${set.length}</b>
           <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end">
             ${drillSetOptions()}
+            <button class="say sm" id="shuffleDrillBtn" ${drillGenerating ? 'disabled' : ''} title="Same questions, different question and answer order">🔀 Reshuffle</button>
+            <button class="say sm" id="newSetBtn" ${drillGenerating ? 'disabled' : ''} title="Generate fresh questions on this material">🔄 Regenerate test</button>
             <span class="badge">${cur.i} ${escText(cur.t)}</span>
             <button class="say sm" data-print="blank" title="Print this test blank, to do on paper">🖨 Blank test</button>
           </span>
@@ -3005,6 +3059,8 @@ function renderQuiz() {
     </div>
   `;
 
+  document.getElementById('shuffleDrillBtn').onclick = reshuffleDrill;
+  document.getElementById('newSetBtn').onclick = generateNewQuestionSet;
   const prevBtn = document.getElementById('quizPrevBtn');
   if (prevBtn) prevBtn.onclick = () => { quizIndex--; renderQuiz(); };
 
@@ -3075,10 +3131,15 @@ async function persistLectureQuiz(l) {
 }
 
 async function generateNewQuestionSet() {
+  if (drillGenerating) return;
   const lectures = getSelectedLectures();
   if (!lectures.length) return;
   const key = localStorage.getItem('ss_gemini_key') || '';
   if (!key) { showToast('Ask a parent to add the Gemini key in Settings (⚙️)'); return; }
+  if (quizIndex < getQuizSet().length && Object.keys(quizAnswers).length && !confirm('Generate a new question set? The current run will restart when the new set is ready. Previous question sets, saved misses and chats are kept.')) return;
+  const scopeAtStart = JSON.stringify([getStudentId(), activeClassCode, lectures.map(l=>l.clientId || l.id)]);
+  const sameScope = () => scopeAtStart === JSON.stringify([getStudentId(), activeClassCode, getSelectedLectures().map(l=>l.clientId || l.id)]);
+  drillGenerating = true;
   const btn = document.getElementById('newSetBtn');
   if (btn) { btn.disabled = true; btn.textContent = '⏳ Writing new questions…'; }
 
@@ -3103,11 +3164,11 @@ async function generateNewQuestionSet() {
     const prompt = `${material}
 
 Write ${target} NEW practice questions for a high school ${cls.name} student on the material above.
-1. Do not repeat or reword any of these existing questions:
+1. Do not repeat the exact wording or simply swap answer positions. Test the same learning objectives with genuinely different prompts, examples, scenarios, recall or application tasks. These are prior questions to avoid copying verbatim:
 ${existing.map(q => '- ' + q).join('\n') || '- (none)'}
 2. Spend extra questions on what he missed before:
 ${misses.map(q => '- ' + q).join('\n') || '- (no misses yet)'}
-3. Cover every section. Lean toward "understanding" questions (why, how, which example fits) over recall.
+3. Cover the same core learning objectives and sections as the existing material. Vary how each concept is tested; balance recall, understanding and application. Do not drift into new topics just to be different.
 4. Exactly 4 options, one correct; "correct" is its 0-based index. Wrong options must be plausible and from this subject; never jokes, hobbies, games, or aviation.
 5. "lecture": the tag of the lecture the question is about (${tagged.map(t => t.tag).join(', ')}). "evidence": a short phrase (under 20 words) from the material. "feedback": one sentence on why the answer is right, no praise.
 6. Plain wording at a Grade ${level} reading level.
@@ -3145,6 +3206,7 @@ Return only JSON: { "quiz_questions":[{"lecture":string,"q":string,"options":[st
     const total = [...byLecture.values()].reduce((n, a) => n + a.length, 0);
     if (!total) throw new Error('No usable new questions came back. Please try again.');
 
+    if (!sameScope()) throw new Error('Selected lessons changed. Return to the original lesson and try again.');
     const batchId = 'b' + Date.now();
     const createdAt = new Date().toISOString();
     for (const [l, items] of byLecture) {
@@ -3154,12 +3216,14 @@ Return only JSON: { "quiz_questions":[{"lecture":string,"q":string,"options":[st
       await persistLectureQuiz(l);
     }
 
-    drillSetChoice = 'newest';
+    drillSetChoice = batchId;
+    drillFreshSince = new Date().toISOString();
     resetQuiz();
-    renderQuiz();
     showToast(`New set ready: ${total} question(s)${dropped ? ` · ${dropped} weak or repeated removed` : ''}`);
   } catch (err) {
     alert('New question set error: ' + err.message);
+  } finally {
+    drillGenerating = false;
     renderQuiz();
   }
 }
