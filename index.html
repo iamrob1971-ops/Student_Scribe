@@ -531,7 +531,7 @@ dialog::backdrop { background: rgba(30,30,30,.55); }
       </div>
       <div class="coach-attach-toolbar">
         <button class="say sm" id="coachUploadImageBtn" type="button" title="Choose an image from this device">📎 Add picture</button>
-        <button class="say sm" id="coachReuseImageBtn" type="button" title="Reuse a picture previously saved from Intake">🖼️ From Intake</button>
+        <button class="say sm" id="coachReuseImageBtn" type="button" title="Reuse a picture or PDF page previously saved from Intake">🖼️ From Intake</button>
         <small>Paste a screenshot here with Ctrl+V (or Cmd+V)</small>
         <input type="file" id="coachImageFileInput" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" multiple hidden>
       </div>
@@ -984,7 +984,7 @@ dialog::backdrop { background: rgba(30,30,30,.55); }
 
 <dialog class="cfg-dlg" id="coachImagePickerDlg" style="max-width:650px" aria-labelledby="coachImagePickerTitle">
   <div class="dlg-head">
-    <h3 id="coachImagePickerTitle" style="margin:0;color:var(--c)">🖼️ Images from Intake</h3>
+    <h3 id="coachImagePickerTitle" style="margin:0;color:var(--c)">📎 Pictures & PDF pages from Intake</h3>
     <button class="say" id="coachImagePickerClose" type="button">✕ Close</button>
   </div>
   <div class="dlg-body" id="coachImagePickerBody" style="gap:7px;max-height:60vh"></div>
@@ -3939,6 +3939,7 @@ let sgFilling = false;
 
 // ↺ Start over (parent PIN): clears his answers, teacher checks and step positions; questions and chats stay
 async function sgStartOver() {
+  if (sgBusy || sgFilling) { showToast('Wait for the current Coach response to finish.'); return; }
   await sgFlush();
   const { l, g } = sgFind();
   if (!g) return;
@@ -3951,6 +3952,7 @@ async function sgStartOver() {
   const now = new Date().toISOString();
   g.questions.forEach(q => {
     q.myAnswer = '';
+    if (q.mc) delete q.mc.picked;
     q.teacher = 'none';
     q.teacherNote = '';
     if (clearSuggested) { q.suggested = ''; q.suggestedBy = ''; delete q.sa; }
@@ -3970,23 +3972,23 @@ async function sgStartOver() {
   showToast(`Started over${clearSuggested ? ', suggested answers cleared' : ', suggested answers kept'}. Tap Sync to update his other device.`);
 }
 
-async function sgParentFill() {
+async function sgParentFill(printAfter = false) {
   const { l, g } = sgFind();
   if (!g) return;
   const pin = prompt('Parent PIN to fill suggested answers for every question:');
   if (pin === null) return;
   const r = await checkParentPin(pin.trim());
   if (r !== 'ok') { showToast(r === 'created' ? 'Parent PIN created.' : 'Incorrect PIN'); if (r !== 'created') return; }
-  const todo = g.questions.filter(q => !(q.suggested || '').trim());
-  if (!todo.length) { showToast('Every question already has a suggested answer'); return; }
+  const todo = g.questions.filter(q => !q.sa && !(q.suggested || '').trim());
+  if (!todo.length) { if (printAfter) sgPrint('suggested'); else showToast('Every question already has a suggested answer'); return; }
   const key = localStorage.getItem('ss_gemini_key') || '';
   const btn = document.getElementById('sgParentFillBtn');
   sgFilling = true;
   document.querySelectorAll('#sgContent button').forEach(b => { b.disabled = true; });
   const prog = document.getElementById('sgFillProgress');
   const showProg = (done) => {
-    btn.innerHTML = `<span class="spin"></span>Filling ${done} of ${todo.length}…`;
-    prog.innerHTML = `<div class="fill-bar"><i style="width:${Math.round(done / todo.length * 100)}%"></i></div>`;
+    if (btn) btn.innerHTML = `<span class="spin"></span>Filling ${done} of ${todo.length}…`;
+    if (prog) prog.innerHTML = `<div class="fill-bar"><i style="width:${Math.round(done / todo.length * 100)}%"></i></div>`;
   };
   showProg(0);
   showToast(`Filling ${todo.length} suggested answers. This takes about ${Math.max(1, Math.round(todo.length / 6 * 0.4))} minute(s).`);
@@ -4012,11 +4014,16 @@ async function sgParentFill() {
         q.sa = sa; q.suggested = saToMarkdown(sa); q.suggestedBy = 'parent'; q.updatedAt = now; filled++;
       });
     }
-    g.parentFilledAt = now;
+    if (g.questions.every(q => q.sa || (q.suggested || '').trim())) g.parentFilledAt = now;
     await persistLectureObj(l);
     showToast(`Filled ${filled} suggested answer(s). Showing them all in Review all.`);
-    sgState.review = true; // see the result right away
+    if (printAfter && sgFind().g === g) {
+      const missing = g.questions.filter(q => !q.sa && !(q.suggested || '').trim()).length;
+      if (!missing) sgPrint('suggested');
+      else showToast(`${missing} answers still missing. Click With suggested answers to retry.`);
+    } else if (sgFind().g === g) sgState.review = true;
   } catch (err) {
+    await persistLectureObj(l);
     alert('Fill error: ' + err.message);
   } finally {
     sgFilling = false;
@@ -4282,7 +4289,7 @@ function openSourcePopupWindow(url) {
   return true;
 }
 
-function displaySourceBlob(blob, filename, mime) {
+function displaySourceBlob(blob, filename, mime, page = 0) {
   const body = document.getElementById('sourceViewerBody');
   const btn = document.getElementById('sourceViewerNewTab');
   clearSourceViewerUrl();
@@ -4294,7 +4301,7 @@ function displaySourceBlob(blob, filename, mime) {
   if (type === 'application/pdf' || name.endsWith('.pdf')) {
     const frame = document.createElement('iframe');
     frame.title = filename;
-    frame.src = sourceViewerObjectUrl;
+    frame.src = sourceViewerObjectUrl + (page > 0 ? '#page=' + page : '');
     body.appendChild(frame);
   } else if (type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(name)) {
     const image = document.createElement('img');
@@ -4320,7 +4327,7 @@ function displaySourceBlob(blob, filename, mime) {
   };
 }
 
-async function openSourceFile(clientId, filename) {
+async function openSourceFile(clientId, filename, page = 0) {
   const dlg = document.getElementById('sourceViewerDlg');
   const body = document.getElementById('sourceViewerBody');
   const openBtn = document.getElementById('sourceViewerNewTab');
@@ -4356,7 +4363,7 @@ async function openSourceFile(clientId, filename) {
       if (!blob) throw new Error('Original not found in Student_Library. It may have been added before originals were saved, or the upload may still be pending on the other device.');
     }
     if (request !== sourceViewerRequest || !dlg.open) return;
-    displaySourceBlob(blob, filename, mime);
+    displaySourceBlob(blob, filename, mime, page);
   } catch (err) {
     if (request !== sourceViewerRequest || !dlg.open) return;
     body.textContent = 'Could not preview this source: ' + err.message;
@@ -4388,7 +4395,7 @@ document.getElementById('sourceViewerDlg').addEventListener('close', () => {
 });
 document.addEventListener('click', e => {
   const btn = e.target.closest('[data-open-source]');
-  if (btn) openSourceFile(btn.dataset.openSource, btn.dataset.sourceName);
+  if (btn) openSourceFile(btn.dataset.openSource, btn.dataset.sourceName, Number(btn.dataset.sourcePage) || 0);
 });
 
 function sgSuggestedPrintHtml(q) {
@@ -4436,7 +4443,7 @@ function sgPrint(kind) {
           (sa.final ? `<div><b>Answer: ${escText(sa.final)}</b></div>` : '') + renderVisuals(sa.visuals);
       } else {
         const text = (q.suggested || '').replace(/^\s*(📒|📘|🌐)[^\n]*\n+/, '');
-        ans = text ? `<div style="white-space:pre-wrap;margin-top:4px">${escText(text.replace(/\*\*/g, ''))}</div>` : lines(3);
+        ans = text ? `<div style="white-space:pre-wrap;margin-top:4px">${escText(text.replace(/\*\*/g, ''))}</div>` : '<div class="tag">Suggested answer not generated yet.</div>';
       }
       if ((q.myAnswer || '').trim()) ans = `<div class="tag" style="margin-top:4px">My answer: ${escText(q.myAnswer)}</div>` + ans;
     }
@@ -4467,7 +4474,9 @@ document.addEventListener('click', (e) => {
   if (t.closest('#sgReviewWriteBtn')) { sgWriteMissing(); return; }
   if (t.closest('#sgOriginalBtn')) { sgOpenOriginal(); return; }
   const pr = t.closest('[data-sg-print]');
-  if (pr) { sgFlush(); sgPrint(pr.dataset.sgPrint); return; }
+  if (pr) { sgFlush(); const kind = pr.dataset.sgPrint;
+    if (kind === 'suggested' && sgFind().g?.questions.some(q => !q.sa && !(q.suggested || '').trim())) sgParentFill(true);
+    else sgPrint(kind); return; }
   if (t.closest('#sgInfoBtn')) {
     const { g, q } = sgFind();
     const id = sgQid(g, q);
@@ -6767,7 +6776,7 @@ function renderCoachAttachmentLinks(attachments) {
   if (!Array.isArray(attachments) || !attachments.length) return '';
   return '<div>' + attachments.map(a => {
     const attrs = a.kind === 'intake'
-      ? `data-open-source="${escSourceAttr(a.lectureClientId || '')}" data-source-name="${escSourceAttr(a.name || '')}"`
+      ? `data-open-source="${escSourceAttr(a.lectureClientId || '')}" data-source-name="${escSourceAttr(a.sourceName || a.name || '')}" data-source-page="${Number(a.page) || 0}"`
       : `data-open-coach-image="${escSourceAttr(a.id || '')}" data-coach-image-name="${escSourceAttr(a.name || '')}" data-coach-image-path="${escSourceAttr(a.path || '')}" data-coach-image-mime="${escSourceAttr(a.mime || '')}"`;
     return `<button type="button" class="coach-attachment-pill" ${attrs}>📷 ${escText(a.name || 'Picture')}</button>`;
   }).join('') + '</div>';
@@ -6781,12 +6790,12 @@ async function listCoachIntakeImages() {
     let l;
     try { l = JSON.parse(rec.studyPayload); } catch (e) { continue; }
     const localFiles = (await idbGetByIndex('lectureFiles', 'byLecture', rec.clientId))
-      .filter(f => /image\//i.test(f.mime || ''));
+      .filter(f => /image\/|application\/pdf/i.test(f.mime || '') || /\.pdf$/i.test(f.name));
     const meta = new Map((l.libFiles || []).map(x => [x.name, x]));
     const names = new Set([
       ...localFiles.map(f => f.name),
-      ...(l.libFiles || []).filter(f => f.kind === 'photo' || /^image\//i.test(f.mime || '')).map(f => f.name),
-      ...((l.coverage && l.coverage.files) || []).filter(f => f.kind === 'photo').map(f => f.label)
+      ...(l.libFiles || []).filter(f => f.kind === 'photo' || f.kind === 'pdf' || /^image\//i.test(f.mime || '') || /\.pdf$/i.test(f.name)).map(f => f.name),
+      ...((l.coverage && l.coverage.files) || []).filter(f => f.kind === 'photo' || f.kind === 'pdf' || (f.kind === 'guide' && /\.pdf$/i.test(f.label))).map(f => f.label)
     ]);
     for (const name of names) {
       const cached = localFiles.find(f => f.name === name);
@@ -6794,7 +6803,7 @@ async function listCoachIntakeImages() {
       results.push({
         name, lectureClientId: rec.clientId, lectureId: l.id, classCode: rec.classCode,
         studentId: rec.studentId || getStudentId(), lectureTitle: l.t || rec.topicLabel || 'Lecture',
-        mime: (cached && cached.mime) || (lib && lib.mime) || 'image/jpeg',
+        mime: (cached && cached.mime) || (lib && lib.mime) || (/\.pdf$/i.test(name) ? 'application/pdf' : 'image/jpeg'),
         path: lib && lib.path,
         cachedBase64: cached && cached.base64
       });
@@ -6806,14 +6815,14 @@ async function listCoachIntakeImages() {
 async function coachOpenIntakePicker() {
   const dlg = document.getElementById('coachImagePickerDlg');
   const box = document.getElementById('coachImagePickerBody');
-  box.textContent = 'Loading saved Intake pictures…';
+  box.textContent = 'Loading saved Intake pictures and PDFs…';
   dlg.showModal();
   try {
     coachGalleryEntries = await listCoachIntakeImages();
     if (!dlg.open) return;
     box.replaceChildren();
     if (!coachGalleryEntries.length) {
-      box.textContent = 'No saved Intake pictures were found for this class. Add a photo in Intake and generate a lecture first, or use Add picture.';
+      box.textContent = 'No saved Intake pictures or PDFs were found for this class. Add a source in Intake first, or use Add picture.';
       return;
     }
     coachGalleryEntries.forEach((f, i) => {
@@ -6821,12 +6830,12 @@ async function coachOpenIntakePicker() {
       b.type = 'button';
       b.className = 'coach-gallery-item';
       const desc = document.createElement('span');
-      const title = document.createElement('div'); title.className = 'coach-gallery-title'; title.textContent = '📷 ' + f.name;
+      const title = document.createElement('div'); title.className = 'coach-gallery-title'; title.textContent = (isCoachPdf(f) ? '📄 ' : '📷 ') + f.name;
       const sub = document.createElement('div'); sub.className = 'coach-gallery-detail';
       sub.textContent = f.lectureTitle + (f.cachedBase64 ? ' · On this device' : ' · From SharePoint');
       desc.append(title, sub);
       b.append(desc);
-      const add = document.createElement('span'); add.textContent = '+ Attach'; add.style.whiteSpace = 'nowrap';
+      const add = document.createElement('span'); add.textContent = isCoachPdf(f) ? 'Choose page →' : '+ Attach'; add.style.whiteSpace = 'nowrap';
       b.append(add);
       b.addEventListener('click', () => coachAttachIntakeImage(i));
       box.append(b);
@@ -6834,9 +6843,36 @@ async function coachOpenIntakePicker() {
   } catch (err) { box.textContent = 'Could not load Intake pictures: ' + err.message; }
 }
 
+function isCoachPdf(f) { return f.mime === 'application/pdf' || /\.pdf$/i.test(f.name || ''); }
+
+async function renderCoachPdfPage(pdf, pageNumber) {
+  const page = await pdf.getPage(pageNumber);
+  const unit = page.getViewport({scale: 1});
+  const viewport = page.getViewport({scale: 2048 / Math.max(unit.width, unit.height)});
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas unavailable');
+  await page.render({canvasContext: ctx, viewport, background: '#ffffff'}).promise;
+  return {mime: 'image/jpeg', base64: canvas.toDataURL('image/jpeg', 0.94).split(',')[1]};
+}
+
+async function chooseCoachPdfPage(blob, entry, box) {
+  const pdfjs = await loadPdfJs();
+  const pdf = await pdfjs.getDocument({data: await blob.arrayBuffer()}).promise;
+  try {
+    const choice = prompt('Attach a page of ' + entry.name + ' (1–' + pdf.numPages + '):', '1');
+    if (choice === null) return null;
+    const page = Number(choice);
+    if (!Number.isInteger(page) || page < 1 || page > pdf.numPages) throw new Error('Enter a valid page number from 1 to ' + pdf.numPages);
+    return {...await renderCoachPdfPage(pdf, page), page};
+  } finally { await pdf.destroy(); }
+}
+
 async function coachAttachIntakeImage(index) {
   const entry = coachGalleryEntries[index];
-  if (!entry || coachImageDraft.length >= COACH_MAX_IMAGES || coachImageLoading) return;
+  if (!entry || chatBusy || coachImageDraft.length >= COACH_MAX_IMAGES || coachImageLoading) return;
+  const target = getActiveChatTargetKey();
   const box = document.getElementById('coachImagePickerBody');
   coachImageLoading = true;
   const oldText = box.textContent;
@@ -6852,13 +6888,13 @@ async function coachAttachIntakeImage(index) {
       mime = blob.type || mime;
       base64 = await blobToBase64(blob);
     }
-    if (!mime.startsWith('image/')) throw new Error('This original file is not an image.');
-    // Use the same image-size budget as pasted screenshots, without uploading
-    // a second copy of the original Intake file to SharePoint.
-    const cleaned = await coachOptimizeImage(new File([coachImageBase64ToBlob(base64, mime)],
-      entry.name, { type: mime }));
+    const sourceBlob = coachImageBase64ToBlob(base64, mime);
+    const cleaned = isCoachPdf(entry) ? await chooseCoachPdfPage(sourceBlob, entry, box) :
+      await coachOptimizeImage(new File([sourceBlob], entry.name, {type: mime}));
+    if (!cleaned) { document.getElementById('coachImagePickerDlg').close(); return; }
+    if (target !== getActiveChatTargetKey() || entry.studentId !== getStudentId() || entry.classCode !== activeClassCode) throw new Error('Coach context changed; select the source again.');
     coachAddDraftAttachment({
-      id: coachImageId(), kind: 'intake', name: entry.name, mime: cleaned.mime, base64: cleaned.base64,
+      id: coachImageId(), kind: 'intake', name: cleaned.page ? entry.name + ' · Page ' + cleaned.page : entry.name, sourceName: entry.name, page: cleaned.page, mime: cleaned.mime, base64: cleaned.base64,
       lectureClientId: entry.lectureClientId, classCode: entry.classCode, studentId: entry.studentId
     });
     document.getElementById('coachImagePickerDlg').close();
@@ -6877,7 +6913,7 @@ async function coachSaveAttachmentRefs(attachments) {
   const refs = [];
   for (const a of attachments) {
     if (a.kind === 'intake') {
-      refs.push({ kind: 'intake', name: a.name, lectureClientId: a.lectureClientId });
+      refs.push({ kind: 'intake', name: a.name, sourceName: a.sourceName || a.name, page: a.page, lectureClientId: a.lectureClientId });
     } else {
       const path = [a.studentId || getStudentId(), a.classCode || activeClassCode,
         'coach-images', a.id + '.jpg'].join('/');
@@ -7003,7 +7039,7 @@ async function sendChatMessage(query, isRetry = false, retryAttachments = null) 
   // Gemini receives real image pixels with the text; prior images are NOT
   // automatically resent on unrelated follow-up turns.
   const userParts = [{ text }];
-  messageAttachments.forEach(a => userParts.push({ inlineData: { mimeType: a.mime, data: a.base64 } }));
+  messageAttachments.forEach(a => { if (a.page) userParts.push({text: 'Original source: ' + a.sourceName + ', PDF page ' + a.page}); userParts.push({ inlineData: { mimeType: a.mime, data: a.base64 } }); });
   contentsPayload.push({ role: 'user', parts: userParts });
  
   const thinkingEl = document.createElement('div');
