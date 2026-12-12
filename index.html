@@ -2640,9 +2640,13 @@ function renderCoverageBar(l) {
   rows.forEach(f => {
     const status = f.used === true ? 'Used in study guide' : f.covered === true ? 'Covered by another source'
       : f.used === false ? 'Not used in generated guide' : '';
+    const meta = (l.libFiles || []).find(x => x.name === f.name);
+    const extraction = meta?.extraction;
+    const roleNote = meta?.role === 'both' ? ' · Material + Study Guide' : '';
+    const qualityNote = extraction?.needsReview ? ' · ⚠ Lite extraction: review diagrams' : '';
     const canRemove = l.clientId && !l.isDemo;
     const remove = canRemove ? `<button class="say sm" data-remove-src="${escSourceAttr(l.clientId)}" data-src-label="${escSourceAttr(f.name)}" title="Remove source and rebuild">✕</button>` : '';
-    h += `<div class="source-file-row"><span>${SOURCE_ICONS[f.kind] || '📎'}</span><span class="source-file-name"><strong>${escText(f.name)}</strong>${status ? `<span class="source-file-status"> · ${escText(status)}</span>` : ''}</span>${sourceOpenButton(l, f)}${remove}</div>`;
+    h += `<div class="source-file-row"><span>${SOURCE_ICONS[f.kind] || '📎'}</span><span class="source-file-name"><strong>${escText(f.name)}</strong>${status ? `<span class="source-file-status"> · ${escText(status)}</span>` : ''}${roleNote || qualityNote ? `<span class="source-file-status">${escText(roleNote + qualityNote)}</span>` : ''}</span>${sourceOpenButton(l, f)}${remove}</div>`;
   });
   h += '</div>';
   if (cov && Array.isArray(cov.files) && cov.files.length && l.clientId && !l.isDemo) {
@@ -4043,7 +4047,7 @@ const lectureUploadTasks = new Map();
 async function uploadLectureFiles(l, docFiles, classCode) {
   const incoming = docFiles.map(f => ({
     name: f.name, originalName: f.originalName || f.name,
-    kind: f.role === 'guide' ? 'guide' : (f.type === 'pdf' ? 'pdf' : 'photo'),
+    kind: intakeKind(f), ...intakeMetadata(f),
     mime: f.mime, path: [getStudentId(), classCode, 'lectures', l.id, f.name.replace(/[\\/]/g, '_')].join('/'),
     status: 'pending'
   }));
@@ -4815,6 +4819,17 @@ function handleStagedFile(file) {
 /* =====================================================================
    STAGED FILES RENDER & CLEAR HELPERS
    ===================================================================== */
+function intakeRole(f) {
+  if (f.role === 'both' || f.role === 'guide' || f.role === 'handout') return f.role;
+  return f.kind === 'guide' ? 'guide' : 'handout';
+}
+function intakeKind(f) {
+  return intakeRole(f) === 'guide' ? 'guide' :
+    (f.type === 'pdf' || f.mime === 'application/pdf' || f.kind === 'pdf' ? 'pdf' : 'photo');
+}
+function intakeMetadata(f) {
+  return { role: intakeRole(f), ...(f.extraction ? { extraction: f.extraction } : {}) };
+}
 function renderStagedFiles() {
   const container = document.getElementById('stagedFilesContainer');
   if (!container) return;
@@ -4827,15 +4842,16 @@ function renderStagedFiles() {
   container.innerHTML = stagedFiles.map((f, idx) => {
     const icon = f.type === 'pdf' ? '📄' : f.type === 'image' ? '📷' : '🎙️';
     const pageTxt = f.pages ? ` (${f.pages} pgs)` : '';
-    const isGuide = f.role === 'guide';
+    const role = intakeRole(f);
 
     return `
       <div class="staged-chip" id="chip_${f.id}">
         <span ${f.originalName && f.originalName !== f.name ? `title="Original filename: ${escSourceAttr(f.originalName)}"` : ''}>${icon} <b>${escText(f.name)}</b>${pageTxt}</span>
         ${f.type === 'pdf' || f.type === 'image' ? `
           <label style="font-size:11px;display:inline-flex;align-items:center;gap:3px;cursor:pointer;margin-left:4px">
-            <input type="checkbox" data-chip-guide="${idx}" ${isGuide ? 'checked' : ''} style="width:auto;margin:0">
-            Study guide
+            <select data-chip-role="${idx}" aria-label="Purpose for ${escSourceAttr(f.name)}" style="font-size:12px;max-width:140px">
+              ${[['handout','Material'],['guide','Study Guide'],['both','Both']].map(([v,label]) => `<option value="${v}" ${role === v ? 'selected' : ''}>${label}</option>`).join('')}
+            </select>
           </label>
         ` : ''}
         <button type="button" class="say sm" data-remove-staged="${idx}" style="padding:0 5px;font-size:11px;margin-left:4px" title="Remove file">✕</button>
@@ -4862,11 +4878,11 @@ document.addEventListener('click', (e) => {
 });
 
 document.addEventListener('change', (e) => {
-  const cb = e.target.closest('[data-chip-guide]');
+  const cb = e.target.closest('[data-chip-role]');
   if (cb) {
-    const idx = parseInt(cb.dataset.chipGuide, 10);
+    const idx = parseInt(cb.dataset.chipRole, 10);
     if (stagedFiles[idx]) {
-      stagedFiles[idx].role = cb.checked ? 'guide' : 'handout';
+      stagedFiles[idx].role = intakeRole({ role: cb.value });
     }
   }
 });
@@ -4892,6 +4908,9 @@ Transcribe all text on this page or photo verbatim, in logical reading order.
     ]
   }], key, model, { temperature: 0.1, maxOutputTokens: 8192 });
 
+  fileObj.extraction = { version: 2, status: 'complete', model: res.modelUsed,
+    finishReason: res.finishReason, extractedAt: new Date().toISOString(),
+    needsReview: /lite/i.test(res.modelUsed || '') };
   return res.text.trim();
 }
 const SLICE_SECONDS = 300;
@@ -5189,7 +5208,7 @@ The sources above are labeled [S1 · kind: name], [S2 · kind: name], and so on.
 7. VOCABULARY: at least 6 key terms a student would need to define on a test (more when the material has them), each with a short definition. Include names of people, places, and technical terms that matter.
 8. Write all explanations at a Grade ${readingLevel} reading level, in plain, mature language.
 10. A source labeled "Teacher correction" overrides anything in the other sources that it contradicts.
-9. Sources of kind "guide" are the teacher's study guide: a list of questions, not answers. Treat each question's topic as something to cover, explaining it from the other sources (or general knowledge when they are silent). Never treat a question as a fact.
+9. Sources of kind "guide" are the teacher's study guide: a list of questions, not answers. Treat each question's topic as something to cover, explaining it from the other sources (or general knowledge when they are silent). Never treat a question as a fact. For mixed material, distinguish explicit explanatory statements from unanswered questions, hypothetical premises and distractors; never treat those questions or distractors as factual evidence.
 
 Return only JSON with this shape:
 { "sections_found":[{"title":string,"sources":[sourceId]}], "topic_label":string, "topic_icon":emoji, "big_ideas":[string],
@@ -5723,13 +5742,14 @@ document.getElementById('generateIntakeBtn').addEventListener('click', async () 
     const guideInputs = []; // teacher study guides: questions are pulled out after the guide is built
     for (const f of docFiles) {
       checkCancel();
-      const kind = f.role === 'guide' ? 'guide' : (f.type === 'pdf' ? 'pdf' : 'photo');
+      const kind = intakeKind(f);
       const sidx = addSource(kind, f.name);
 
       // Extract text via Gemini OCR if not already cached
       if (!f.extractedText) {
         f.extractedText = await extractDocText(f, key, model, setStatus);
       }
+      if (f.extraction?.needsReview) showToast('Visual extraction used a Lite model: ' + f.name + '. Review diagrams against the original.');
       checkCancel();
 
       // Send the clean, lightweight transcribed text downstream instead of raw Base64
@@ -5737,7 +5757,7 @@ document.getElementById('generateIntakeBtn').addEventListener('click', async () 
       sourceTexts[sidx] = f.extractedText;
 
       // Only teacher study-guide worksheets keep raw Base64 for the specialized extractStudyGuide parser
-      if (kind === 'guide') {
+      if (intakeRole(f) !== 'handout') {
         guideInputs.push({
           name: f.name,
           parts: [
@@ -5791,7 +5811,7 @@ document.getElementById('generateIntakeBtn').addEventListener('click', async () 
       quizResult = await generatePracticeQuiz({ parts, study, sourceList, className: currentClass.name,
         readingLevel, key, model, corpus, onStatus: setStatus, sourceTexts });
     } catch (qErr) {
-      console.warn('Quiz generation failed', qErr);
+      throw new Error('Practice test generation failed: ' + qErr.message + '. Your Intake files remain available for retry.');
     }
     study.quiz = quizResult.quiz;
     const haveTerms = new Set(study.vocab.map(v => v.term.toLowerCase()));
@@ -5807,7 +5827,7 @@ document.getElementById('generateIntakeBtn').addEventListener('click', async () 
       try {
         newGuides.push(await extractStudyGuide(guideInputs[gi], key, model, gi));
       } catch (gErr) {
-        console.warn('Study guide extraction failed', gErr);
+        throw new Error('Teacher study guide extraction failed for ' + guideInputs[gi].name + ': ' + gErr.message + '. Your Intake files remain available for retry.');
       }
     }
 
@@ -5920,7 +5940,7 @@ document.getElementById('generateIntakeBtn').addEventListener('click', async () 
         id: 'lf_' + Date.now() + Math.random().toString(36).slice(2, 6),
         lectureClientId: targetLecture.clientId,
         name: f.name, originalName: f.originalName || f.name,
-        kind: f.role === 'guide' ? 'guide' : (f.type === 'pdf' ? 'pdf' : 'photo'),
+        kind: intakeKind(f), ...intakeMetadata(f),
         mime: f.mime,
         base64: f.base64,
         extractedText: f.extractedText || '', // Cached OCR text for all future rebuilds
@@ -6428,12 +6448,13 @@ async function queryGeminiWaterfall(contentsPayload, key, chosenModel, opts = {}
   const chain = [chosenModel, 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']
     .filter((v, i, a) => v && a.indexOf(v) === i);
  
+  let outputBudget = opts.maxOutputTokens ?? 8192;
   const buildBody = (withThinking) => {
     const body = {
       contents: contentsPayload,
       generationConfig: {
         temperature: opts.temperature ?? 0.3,
-        maxOutputTokens: opts.maxOutputTokens ?? 8192
+        maxOutputTokens: outputBudget
       }
     };
     if (withThinking) body.generationConfig.thinkingConfig = { thinkingLevel: 'low' };
@@ -6482,11 +6503,20 @@ async function queryGeminiWaterfall(contentsPayload, key, chosenModel, opts = {}
  
       const out = extractGeminiText(data);
       if (out.blocked) throw new Error('Safety filter block: ' + out.blocked);
+      if (out.finish === 'MAX_TOKENS') {
+        lastError = `${curModel}: response cut off (MAX_TOKENS); incomplete output was discarded`;
+        if (outputBudget < 32768) { outputBudget = Math.min(32768, outputBudget * 2); continue; }
+        break;
+      }
+      if (out.finish && out.finish !== 'STOP') {
+        lastError = `${curModel}: incomplete response (${out.finish})`;
+        break;
+      }
       if (!out.text) {
         lastError = `${curModel}: empty response`;
         break;
       }
-      return { text: out.text, modelUsed: curModel };
+      return { text: out.text, modelUsed: curModel, finishReason: out.finish };
     }
   }
   throw new Error(lastError || 'All models busy');
@@ -7843,7 +7873,12 @@ function mergeLectureRecs(localRec, remoteRec) {
     const key = String(f.path || f.name || '').toLowerCase();
     if (!key) return;
     const old = libraryFiles.get(key);
-    if (!old || (f.status === 'uploaded' && old.status !== 'uploaded')) libraryFiles.set(key, f);
+    if (!old) libraryFiles.set(key, f);
+    else {
+      const preferred = f.status === 'uploaded' && old.status !== 'uploaded' ? f : old;
+      const other = preferred === f ? old : f;
+      libraryFiles.set(key, { ...other, ...preferred, role: [old.role, f.role].includes('both') ? 'both' : (preferred.role || other.role), extraction: preferred.extraction || other.extraction });
+    }
   });
   base.libFiles = [...libraryFiles.values()];
 
