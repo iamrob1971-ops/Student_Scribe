@@ -529,7 +529,7 @@ dialog::backdrop { background: rgba(30,30,30,.55); }
         <button class="btn alt sample-q">Explain it with a real-world analogy</button>
         <button class="btn alt sample-q">Give me a quick 3-question drill</button>
       </div>
-      <div style="margin:8px 0"><button class="btn alt" type="button" id="guidedReviewBtn">📖 Guided Review</button><small style="margin-left:8px;color:var(--mut)">Study a PDF one page at a time</small></div>
+      <div style="margin:8px 0"><button class="btn alt" type="button" id="guidedReviewBtn">📖 Guided Review</button><small style="margin-left:8px;color:var(--mut)">Study a PDF one page at a time</small><label style="display:block;font-size:12px;margin-top:6px"><input type="checkbox" id="coachAutoVisual" checked> Automatically show relevant source diagrams</label></div>
       <div class="coach-attach-toolbar">
         <button class="say sm" id="coachUploadImageBtn" type="button" title="Choose an image from this device">📎 Add picture</button>
         <button class="say sm" id="coachReuseImageBtn" type="button" title="Reuse a picture or PDF page previously saved from Intake">🖼️ From Intake</button>
@@ -6986,12 +6986,75 @@ document.addEventListener('click', e => {
     btn.dataset.coachImagePath, btn.dataset.coachImageMime);
 });
 
+
+/* Conservative retrieval from indexed original PDF pages. No model call to rank.
+   Scope is the selected lessons only. Manual attachments always take precedence. */
+function coachVisualTerms(value) {
+  const stop=new Set('about what which where when does have with from that this these those please explain help understand show diagram diagrams graph graphs picture pictures figure figures page pages study material review question questions using original source cell biology tell would could should mean means happens happen during into their they them then than also how why can for the and are was were not you your test make give interactive'.split(' '));
+  return [...new Set((String(value||'').toLowerCase().match(/[a-z0-9]{3,}/g)||[]).map(w=>w.length>4?w.replace(/s$/,''):w).filter(w=>!stop.has(w)))];
+}
+function coachVisualRank(query, records) {
+  const terms=coachVisualTerms(query);
+  if(!terms.length)return [];
+  return records.map(r=>{
+    const d=r.data, fig=d.figures||[];
+    const labels=new Set(coachVisualTerms([d.title,...fig.flatMap(f=>[f.title,...(f.labels||[])])].join(' ')));
+    const context=new Set(coachVisualTerms([d.explanation,...fig.map(f=>f.relationships)].join(' ')));
+    const strong=terms.filter(t=>labels.has(t)).length;
+    const weak=terms.filter(t=>!labels.has(t)&&context.has(t)).length;
+    return {...r,strong,score:strong*4+weak};
+  }).filter(r=>r.strong>=1&&r.score>=4&&(terms.length===1||r.strong>=2||r.score>=5)).sort((a,b)=>b.score-a.score);
+}
+async function coachFindRelevantPage(query) {
+  if(!document.getElementById('coachAutoVisual')?.checked||!query.trim()||/\b(draw|plot|sketch|create a graph)\b/i.test(query))return null;
+  const student=getStudentId(),cls=activeClassCode,target=getActiveChatTargetKey(), selected=getSelectedLectures();
+  const selectedIds=new Set(selected.map(l=>l.clientId));
+  const records=[];
+  for(let i=0;i<localStorage.length;i++){
+    const k=localStorage.key(i);
+    if(!k?.startsWith('ss_guided_v1:')||!/:page:\d+$/.test(k))continue;
+    try{
+      const tail=k.match(/:page:(\d+)$/), ids=JSON.parse(k.slice('ss_guided_v1:'.length,-tail[0].length));
+      if(ids[0]!==student||ids[1]!==cls||!selectedIds.has(ids[2]))continue;
+      const d=JSON.parse(localStorage.getItem(k)||'null');
+      if(d?.version===1&&Array.isArray(d.figures)&&d.figures.length)records.push({clientId:ids[2],name:ids[3],page:Number(tail[1]),data:d});
+    }catch(e){}
+  }
+  const ranked=coachVisualRank(query,records);
+  if(!ranked.length)return null;
+  // Avoid guessing when distinct sources/pages score equally.
+  if(ranked.length>1&&ranked[0].score===ranked[1].score)return null;
+  const hit=ranked[0], entries=await listCoachIntakeImages();
+  const f=entries.find(x=>x.lectureClientId===hit.clientId&&x.name===hit.name&&isCoachPdf(x));
+  if(!f||student!==getStudentId()||cls!==activeClassCode||target!==getActiveChatTargetKey())return null;
+  const blob=f.cachedBase64?coachImageBase64ToBlob(f.cachedBase64,'application/pdf'):await downloadFromLibrary(f.path||[f.studentId,f.classCode,'lectures',f.lectureId,f.name.replace(/[\\/]/g,'_')].join('/'),await getMsalToken());
+  if(!blob)return null;
+  const lib=await loadPdfJs(),pdf=await lib.getDocument({data:await blob.arrayBuffer()}).promise;
+  try{
+    if(hit.page<1||hit.page>pdf.numPages)return null;
+    const image=await renderCoachPdfPage(pdf,hit.page);
+    if(student!==getStudentId()||cls!==activeClassCode||target!==getActiveChatTargetKey())return null;
+    return {...image,id:coachImageId(),kind:'intake',name:f.name+' · Page '+hit.page,sourceName:f.name,page:hit.page,lectureClientId:f.lectureClientId,studentId:student,classCode:cls,autoVisual:true};
+  }finally{await pdf.destroy();}
+}
+const coachAutoVisualToggle=document.getElementById('coachAutoVisual');
+coachAutoVisualToggle.checked=localStorage.getItem('ss_coach_auto_visual')!=='off';
+coachAutoVisualToggle.onchange=()=>localStorage.setItem('ss_coach_auto_visual',coachAutoVisualToggle.checked?'on':'off');
+
 async function sendChatMessage(query, isRetry = false, retryAttachments = null) {
   if (chatBusy || coachImageLoading) return;
   const messageAttachments = retryAttachments || coachImageDraft.slice();
   const typed = (query || document.getElementById('chatInput').value).trim();
   const text = typed || (messageAttachments.length ? 'Please explain the attached picture using our class material where relevant.' : '');
   if (!text) return;
+  const initialTarget=getActiveChatTargetKey(), initialStudent=getStudentId(), initialClass=activeClassCode;
+  if (!isRetry && !messageAttachments.length && typed && localStorage.getItem('ss_gemini_key')) {
+    setChatBusy(true);
+    try { const found=await coachFindRelevantPage(typed); if(found) messageAttachments.push(found); }
+    catch(e) { console.warn('Optional source retrieval:',e.message); }
+    finally { setChatBusy(false); }
+    if(initialTarget!==getActiveChatTargetKey()||initialStudent!==getStudentId()||initialClass!==activeClassCode)return;
+  }
   document.getElementById('chatInput').value = '';
   autoGrow(document.getElementById('chatInput'));
   setChatBusy(true);
@@ -7011,6 +7074,7 @@ async function sendChatMessage(query, isRetry = false, retryAttachments = null) 
         thumbnail.title = a.name;
         thumbnail.style.cssText = 'width:74px;height:74px;object-fit:contain;background:#fff;border-radius:8px';
         preview.appendChild(thumbnail);
+        if(a.autoVisual){const note=document.createElement('small');note.textContent='Automatically found: '+a.name;preview.appendChild(note);}
       });
       userMsgEl.appendChild(preview);
     }
@@ -7031,7 +7095,7 @@ async function sendChatMessage(query, isRetry = false, retryAttachments = null) 
  
   const model = localStorage.getItem('ss_gemini_model') || 'gemini-3.8-flash';
   const broad = isBroadQuestion(text);
-  const systemContext = buildCoachSystem(getSelectedLectures(), { includeTranscript: !broad, question: text });
+  const systemContext = buildCoachSystem(getSelectedLectures(), { includeTranscript: !broad, question: text }) + (messageAttachments.some(a=>a.autoVisual)?'\nAn original source page was retrieved automatically. Use it when relevant, cite its real filename and page, and do not invent labels. If it does not answer the question, say so.':'');
  
   const targetKey = getActiveChatTargetKey();
   const exchanges = getVisibleExchanges(targetKey).filter(ex => !ex.isMiss && ex.context !== 'drill' && ex.context !== 'guide');
