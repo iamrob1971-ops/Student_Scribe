@@ -529,6 +529,7 @@ dialog::backdrop { background: rgba(30,30,30,.55); }
         <button class="btn alt sample-q">Explain it with a real-world analogy</button>
         <button class="btn alt sample-q">Give me a quick 3-question drill</button>
       </div>
+      <div style="margin:8px 0"><button class="btn alt" type="button" id="guidedReviewBtn">📖 Guided Review</button><small style="margin-left:8px;color:var(--mut)">Study a PDF one page at a time</small></div>
       <div class="coach-attach-toolbar">
         <button class="say sm" id="coachUploadImageBtn" type="button" title="Choose an image from this device">📎 Add picture</button>
         <button class="say sm" id="coachReuseImageBtn" type="button" title="Reuse a picture or PDF page previously saved from Intake">🖼️ From Intake</button>
@@ -990,6 +991,10 @@ dialog::backdrop { background: rgba(30,30,30,.55); }
   <div class="dlg-body" id="coachImagePickerBody" style="gap:7px;max-height:60vh"></div>
 </dialog>
 
+<dialog class="cfg-dlg" id="guidedReviewDlg" style="width:min(900px,96vw);max-width:96vw" aria-labelledby="guidedReviewTitle">
+  <div class="dlg-head"><h3 id="guidedReviewTitle" style="margin:0">📖 Guided Review</h3><button class="say" type="button" id="guidedReviewClose">✕ Back to Coach</button></div>
+  <div class="dlg-body" id="guidedReviewBody" style="display:block;max-height:76vh;overflow:auto"></div>
+</dialog>
 <div class="toast" id="toast"></div>
  
 <script>
@@ -6698,7 +6703,7 @@ function renderCoachImageDraft() {
     pin.className = 'say sm';
     pin.type = 'button';
     const remaining = Number(a.sendRemaining) || 0;
-    pin.textContent = remaining ? '📌 ' + (a.sentOnce ? remaining + ' left' : '3 sends') : '📌 Keep 3';
+    pin.textContent = remaining ? '📌 ' + (a.sentOnce ? remaining + ' questions left' : 'Keep for 3 questions ✓') : '📌 Keep for 3 questions';
     pin.title = remaining ? 'Stop automatically including this picture in new questions'
       : 'Include this picture in the next three successful Coach questions';
     pin.disabled = chatBusy;
@@ -7091,18 +7096,18 @@ async function sendChatMessage(query, isRetry = false, retryAttachments = null) 
     feed.appendChild(aiMsgEl);
     feed.scrollTop = feed.scrollHeight;
     // Graphing questions get their drawing too, added when ready and saved with the exchange
-    if (VISUAL_Q.test(text) || VISUAL_Q.test(result.text)) {
+    if ((!messageAttachments.length && (VISUAL_Q.test(text) || VISUAL_Q.test(result.text))) || /\b(draw|plot|sketch|create a graph)\b.*\b(coordinate|axis|axes|line|function|equation|slope|points)\b/i.test(text)) {
       const slot = aiMsgEl.querySelector('.chat-vis');
       slot.innerHTML = '<small style="color:var(--mut)"><span class="spin"></span>Drawing…</small>';
       const failNote = '<small style="color:var(--mut)">⚠️ Could not draw this one. Ask again, or try "draw it on a coordinate plane".</small>';
       visualsForChat(text, result.text).then(vis => {
-        if (!vis.length) { slot.innerHTML = EXPLICIT_VIS_Q.test(text) ? failNote : ''; return; }
+        if (!vis.length) { slot.innerHTML = /\b(draw|plot|sketch|create a graph)\b/i.test(text) ? failNote : ''; return; }
         slot.innerHTML = renderVisuals(vis);
         const list = loadExchangesForTarget(targetKey);
         const ex = list.find(x => x.ts === exTs);
         if (ex) { ex.visuals = vis; saveExchangesForTarget(targetKey, list); }
         feed.scrollTop = feed.scrollHeight;
-      }).catch(() => { slot.innerHTML = EXPLICIT_VIS_Q.test(text) ? failNote : ''; });
+      }).catch(() => { slot.innerHTML = /\b(draw|plot|sketch|create a graph)\b/i.test(text) ? failNote : ''; });
     }
   } catch (err) {
     stopTimer();
@@ -9642,6 +9647,125 @@ console.info('Student Study', APP_VERSION);
     const accs = client.getAllAccounts();
     if (accs.length) updateUserBadge(accs[0]);
   }
+})();
+</script>
+<script>
+/* Independent guided PDF review. Original page pixels are supplied for analysis
+   and grading. Local page index and progress are scoped to student/class/source. */
+(function () {
+ const dlg=document.getElementById('guidedReviewDlg'), body=document.getElementById('guidedReviewBody');
+ let S=null, seq=0, ctl=null;
+ const E=v=>escText(String(v??''));
+ const schema={type:'OBJECT',properties:{
+  title:{type:'STRING'},text:{type:'STRING'},explanation:{type:'STRING'},
+  figures:{type:'ARRAY',items:{type:'OBJECT',properties:{title:{type:'STRING'},type:{type:'STRING'},labels:{type:'ARRAY',items:{type:'STRING'}},relationships:{type:'STRING'}},required:['title','type','labels','relationships']}},
+  questions:{type:'ARRAY',items:{type:'OBJECT',properties:{prompt:{type:'STRING'},answer:{type:'STRING'},hint:{type:'STRING'},visual:{type:'BOOLEAN'}},required:['prompt','answer','hint','visual']}}
+ },required:['title','text','explanation','figures','questions']};
+ function key(f){return 'ss_guided_v1:'+JSON.stringify([getStudentId(),activeClassCode,f.lectureClientId,f.name]);}
+ function read(k){try{return JSON.parse(localStorage.getItem(k)||'{}');}catch(e){return {};}}
+ function write(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch(e){showToast('Review storage is full; progress may not resume.');}}
+ function valid(t){return dlg.open&&S&&t===seq&&S.student===getStudentId()&&S.cls===activeClassCode&&S.target===getActiveChatTargetKey();}
+ function cancel(){seq++;if(ctl)ctl.abort();ctl=null;if(S?.pdf)S.pdf.destroy().catch(()=>{});S=null;}
+ function btn(label,fn,primary=false){const b=document.createElement('button');b.type='button';b.className=primary?'btn sm':'btn alt sm';b.textContent=label;b.onclick=fn;return b;}
+ function status(text){body.replaceChildren();const p=document.createElement('p');p.setAttribute('role','status');p.textContent=text;body.append(p);}
+ function save(){if(S)write(S.key+':progress:'+S.mode,{page:S.page,answers:S.answers});}
+ async function picker(){
+  cancel();const t=seq;status('Finding PDFs in your selected lessons…');
+  try{
+   const selected=new Set(getSelectedLectures().map(l=>l.clientId));
+   const entries=(await listCoachIntakeImages()).filter(f=>isCoachPdf(f)&&selected.has(f.lectureClientId));
+   if(!dlg.open||t!==seq)return;
+   body.innerHTML='<p>Choose a PDF once. Coach handles the pages.</p><label>Review style <select id="guidedMode"><option value="full">Full review — text and diagrams</option><option value="visual">Diagrams and graphs only</option><option value="test">Test me — questions first</option></select></label><div id="guidedFiles" style="display:grid;gap:8px;margin-top:12px"></div>';
+   const list=body.querySelector('#guidedFiles');
+   if(!entries.length){list.textContent='No PDF found. Select a lesson with an Intake PDF and try again.';return;}
+   entries.forEach(f=>list.append(btn(f.name+' — '+f.lectureTitle,()=>start(f,body.querySelector('#guidedMode').value))));
+  }catch(e){if(dlg.open&&t===seq)status('Could not list documents: '+e.message);}
+ }
+ async function start(f,mode){
+  cancel();const t=seq,k=key(f),p=read(k+':progress:'+mode);
+  S={entry:f,key:k,mode,student:getStudentId(),cls:activeClassCode,target:getActiveChatTargetKey(),page:Number(p.page)||1,answers:p.answers||{},pdf:null};
+  status('Opening original PDF…');
+  try{
+   let blob=f.cachedBase64?coachImageBase64ToBlob(f.cachedBase64,'application/pdf'):await downloadFromLibrary(f.path||[f.studentId,f.classCode,'lectures',f.lectureId,f.name.replace(/[\\/]/g,'_')].join('/'),await getMsalToken());
+   if(!blob)throw Error('Original PDF is unavailable. Sync from the original device.');
+   const lib=await loadPdfJs(),pdf=await lib.getDocument({data:await blob.arrayBuffer()}).promise;
+   if(!valid(t)){await pdf.destroy();return;}
+   S.pdf=pdf;await loadPage(Math.max(1,Math.min(pdf.numPages,S.page)));
+  }catch(e){if(valid(t)){status(e.message);body.append(btn('Try again',()=>start(f,mode)),btn('Choose another PDF',picker));}}
+ }
+ function normalize(raw,native,model){
+  if(!raw||!Array.isArray(raw.figures)||!Array.isArray(raw.questions)||!String(raw.explanation||'').trim())throw Error('Incomplete page analysis.');
+  return {version:1,title:String(raw.title||'Review page'),text:String(raw.text||''),nativeText:native,explanation:String(raw.explanation),figures:raw.figures.filter(f=>f&&f.title).slice(0,20).map(f=>({title:String(f.title),type:String(f.type||''),labels:Array.isArray(f.labels)?f.labels.map(String):[],relationships:String(f.relationships||'')})),questions:raw.questions.filter(q=>q&&String(q.prompt||'').trim()&&String(q.answer||'').trim()).slice(0,8).map(q=>({prompt:String(q.prompt),answer:String(q.answer),hint:String(q.hint||'Look at the source page.'),visual:!!q.visual})),model,at:new Date().toISOString()};
+ }
+ async function loadPage(n,force=false){
+  if(!S?.pdf)return;const t=++seq;if(ctl)ctl.abort();ctl=null;
+  S.page=n;S.data=null;save();status('Reading page '+n+' of '+S.pdf.numPages+'…');
+  try{
+   const pg=await S.pdf.getPage(n),tx=await pg.getTextContent(),native=tx.items.map(x=>x.str||'').join(' '),image=await renderCoachPdfPage(S.pdf,n);
+   if(!valid(t))return;S.image=image;
+   const k=S.key+':page:'+n;let data=force?null:read(k);
+   if(!data?.version){
+    const api=localStorage.getItem('ss_gemini_key')||'';if(!api)throw Error('Ask a parent to add the Gemini key.');
+    const c=new AbortController();ctl=c;const timer=setTimeout(()=>c.abort(),90000);
+    try{
+     const l=findLectureByClientId(S.entry.lectureClientId);
+     const instruction='Analyze the attached original PDF page '+n+'. Transcribe visible educational text faithfully. Identify instructional figures, graphs and diagrams, their readable labels and relationships; exclude decoration and ordinary text. Do not invent unreadable labels. Explain in short accessible sentences. Flag conflicts with class notes or established knowledge rather than silently changing the source. Generate 2–5 short typed-answer or fill-in-the-blank questions with answers and hints. Mark visual true only when the question depends on the image. If no diagrams, return figures: []. If no educational content, return questions: []. Never treat unanswered questions or distractors as facts. Return JSON only.';
+     const result=await queryGeminiWaterfall([{role:'user',parts:[{text:instruction+'\nNative PDF text (may be incomplete):\n'+native},{inlineData:{mimeType:image.mime,data:image.base64}}]}],api,getStudyModel(),{system:buildCoachSystem(l?[l]:getSelectedLectures(),{includeTranscript:false,question:native.slice(0,500)})+'\nReturn the requested JSON object, not a conversational answer.',responseMimeType:'application/json',responseSchema:schema,temperature:0.2,maxOutputTokens:12288,signal:c.signal});
+     if(!valid(t))return;data=normalize(parseModelJson(result.text),native,result.modelUsed);write(k,data);
+    }finally{clearTimeout(timer);if(ctl===c)ctl=null;}
+   }
+   if(!valid(t))return;S.data=data;
+   const p=S.answers[n]||(S.answers[n]={index:0,items:{}});p.index=Math.max(0,Math.min(Math.max(0,qs().length-1),Number(p.index)||0));render();
+  }catch(e){if(valid(t)){status('Could not read page '+n+': '+e.message);body.append(btn('Try again',()=>loadPage(n,force)),btn('Back to documents',picker));}}
+ }
+ function qs(){return (S?.data?.questions||[]).filter(q=>S.mode!=='visual'||q.visual);}
+ function speak(text){if(!('speechSynthesis'in window)){showToast('Read aloud unavailable.');return;}speechSynthesis.cancel();speechSynthesis.speak(new SpeechSynthesisUtterance(text));}
+ function render(){
+  if(!S?.data)return;
+  const {data,entry,page,pdf,mode,image}=S,p=S.answers[page],questions=qs(),q=questions[p.index];
+  const st=p.items[p.index]||(p.items[p.index]={value:'',feedback:'',reveal:false,hint:false});
+  body.innerHTML='<div class="row" style="flex-wrap:wrap;gap:8px"><b>'+E(entry.name)+'</b><span>Page '+page+' of '+pdf.numPages+'</span></div><h3>'+E(data.title)+'</h3><details '+(data.figures.length?'open':'')+'><summary>Original page — tap to show or hide</summary><img id="guidedPageImage" alt="Original PDF page" style="width:100%;max-height:55vh;object-fit:contain;background:white;cursor:zoom-in"></details><div id="guidedExplain"></div><div id="guidedQuestion"></div><div class="row" id="guidedNav" style="flex-wrap:wrap;gap:8px;margin-top:12px"></div><small>Progress and page analysis saved on this device. '+E(data.model||'')+(/lite/i.test(data.model||'')?' · Check diagrams against the original.':'')+'</small>';
+  const img=body.querySelector('#guidedPageImage');img.src='data:'+image.mime+';base64,'+image.base64;img.onclick=()=>{img.style.maxHeight=img.style.maxHeight==='none'?'55vh':'none';};
+  const explanation=document.createElement('details');explanation.open=mode==='full'||(mode==='visual'&&data.figures.length>0);
+  explanation.innerHTML='<summary><b>Coach explanation / study material</b></summary><p style="white-space:pre-wrap">'+E(data.explanation)+'</p>';
+  explanation.append(btn('🔊 Read explanation',()=>speak(data.explanation)));
+  if(data.figures.length){const f=document.createElement('div');f.innerHTML=data.figures.map(x=>'<p><b>'+E(x.title)+'</b><br>'+E(x.relationships)+'</p>').join('');explanation.append(f);}
+  const source=document.createElement('details');source.innerHTML='<summary>Read extracted page text</summary><p style="white-space:pre-wrap">'+E(data.text||data.nativeText)+'</p>';
+  body.querySelector('#guidedExplain').append(explanation,source);
+  const area=body.querySelector('#guidedQuestion');
+  if(!q)area.textContent=mode==='visual'?'No diagram questions on this page. Use Next page to continue.':'No practice questions on this page. Continue when ready.';
+  else{
+   area.innerHTML='<hr><b>Question '+(p.index+1)+' of '+questions.length+'</b><p>'+E(q.prompt)+'</p><textarea id="guidedAnswer" rows="2" placeholder="Type your answer here" style="width:100%">'+E(st.value)+'</textarea><div id="guidedActions" class="row" style="flex-wrap:wrap;gap:6px;margin-top:8px"></div><div id="guidedFeedback" aria-live="polite"></div>';
+   const answer=area.querySelector('#guidedAnswer');answer.oninput=()=>{st.value=answer.value;st.feedback='';save();};
+   const actions=area.querySelector('#guidedActions');
+   actions.append(btn('🔊 Read question',()=>speak(q.prompt)),btn('Check my answer',()=>grade(q,st),true),btn('Hint',()=>{st.hint=true;save();render();}),btn('Show answer',()=>{st.reveal=true;save();render();}),btn('Try again',()=>{st.value='';st.feedback='';st.reveal=false;st.hint=false;save();render();body.querySelector('#guidedAnswer')?.focus();}));
+   const feedback=area.querySelector('#guidedFeedback');
+   if(st.hint)feedback.innerHTML+='<p><b>Hint:</b> '+E(q.hint)+'</p>';
+   if(st.feedback)feedback.innerHTML+='<p style="white-space:pre-wrap">'+E(st.feedback)+'</p>';
+   if(st.reveal){feedback.innerHTML+='<p><b>Suggested answer:</b> '+E(q.answer)+'</p>';feedback.append(btn('🔊 Read answer',()=>speak(q.answer)));}
+   if(p.index+1<questions.length)actions.append(btn('Next question →',()=>{p.index++;save();render();}));
+   if(p.index>0)actions.append(btn('Previous question',()=>{p.index--;save();render();}));
+  }
+  const nav=body.querySelector('#guidedNav');
+  if(page>1)nav.append(btn('← Previous page',()=>loadPage(page-1)));
+  if(page<pdf.numPages)nav.append(btn('Next page →',()=>loadPage(page+1),true));else nav.append(btn('Finish review',()=>dlg.close(),true));
+  nav.append(btn('Reanalyze page',()=>{if(confirm('Regenerate this page? Saved answers for this page in all review styles will be cleared.')){for(const m of ['full','visual','test']){const k=S.key+':progress:'+m,p=read(k);if(p.answers){delete p.answers[page];write(k,p);}}delete S.answers[page];loadPage(page,true);}}),btn('Choose another PDF',picker));
+ }
+ async function grade(q,st){
+  if(!st.value.trim()){showToast('Type an answer first or choose Show answer.');return;}
+  if(ctl)return;const t=seq,submitted=st.value;
+  const tidy=v=>v.toLowerCase().trim().replace(/[.!?]+$/,'');
+  if(tidy(submitted)===tidy(q.answer)){st.feedback='Correct! '+q.answer;save();render();return;}
+  const c=new AbortController();ctl=c;const timer=setTimeout(()=>c.abort(),45000);
+  body.querySelector('#guidedFeedback').textContent='Checking your answer…';
+  try{
+   const result=await queryGeminiWaterfall([{role:'user',parts:[{text:'Grade for meaning, not minor spelling mistakes. Be brief. Say correct, partly correct, or try again; explain what is missing. Do not reveal the entire answer unless correct. Show answer is available separately.\nQuestion: '+q.prompt+'\nReference answer: '+q.answer+'\nStudent answer: '+submitted},{inlineData:{mimeType:S.image.mime,data:S.image.base64}}]}],localStorage.getItem('ss_gemini_key')||'',getStudyModel(),{temperature:0.1,maxOutputTokens:2048,signal:c.signal});
+   if(valid(t)&&st.value===submitted){st.feedback=result.text;save();render();}
+  }catch(e){if(valid(t)){st.feedback='Could not check right now. Try again or select Show answer.';save();render();}}finally{clearTimeout(timer);if(ctl===c)ctl=null;}
+ }
+ document.getElementById('guidedReviewBtn').onclick=()=>{if(chatBusy||coachImageLoading){showToast('Wait for Coach to finish first.');return;}dlg.showModal();picker();};
+ document.getElementById('guidedReviewClose').onclick=()=>dlg.close();
+ dlg.addEventListener('close',()=>{save();cancel();if('speechSynthesis'in window)speechSynthesis.cancel();});
 })();
 </script>
 <script src="./interactive-tests.js"></script>
