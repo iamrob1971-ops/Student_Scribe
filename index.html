@@ -3312,6 +3312,7 @@ Otherwise, answer his follow-up about this question. If he got it wrong, help hi
    ===================================================================== */
 let sgState = null; // { clientId, guideId, idx }
 let sgMode = 'written'; // 'written' | 'mc' | 'mixed'
+let sgShuffle = null; // presentation only; canonical worksheet and answer indices stay unchanged
 const sgInfoOpen = new Set(JSON.parse(localStorage.getItem('ss_sg_info_open') || '[]'));
 let sgSaveTimer = null;
 let sgBusy = false;
@@ -3325,6 +3326,57 @@ function sgFind() {
 }
 
 function sgQid(g, q) { return `${g.id}:${q.id}`; }
+function sgShuffleActive(g) {
+  return sgMode !== 'written' && sgShuffle && sgShuffle.clientId === sgState?.clientId &&
+    sgShuffle.guideId === g.id && sgShuffle.order.length === g.questions.length &&
+    sgShuffle.order.every(id => g.questions.some(q => q.id === id));
+}
+function sgQuestionOrder(g) {
+  return sgShuffleActive(g) ? sgShuffle.order.map(id => g.questions.findIndex(q => q.id === id)) : g.questions.map((_,i)=>i);
+}
+function sgOptionOrder(g,q) {
+  const base=q.mc.options.map((_,i)=>i);
+  if(!sgShuffleActive(g) || q.mc.format==='tf' || base.length<2)return base;
+  const cached=sgShuffle.options.get(q.id);
+  if(cached && cached.signature===JSON.stringify([q.mc.options,q.mc.correct]))return cached.order;
+  const order=changedOrder(base);
+  if(order.indexOf(q.mc.correct)===q.mc.correct){
+    const i=q.mc.correct,j=(i+1)%order.length;
+    [order[i],order[j]]=[order[j],order[i]];
+  }
+  sgShuffle.options.set(q.id,{signature:JSON.stringify([q.mc.options,q.mc.correct]),order});
+  return order;
+}
+function sgNavigateBy(delta){
+  const {g}=sgFind();if(!g)return;
+  const order=sgQuestionOrder(g),pos=order.indexOf(sgState.idx);
+  if(order[pos+delta]!==undefined)sgState.idx=order[pos+delta];
+  renderStudyGuideScreen();
+}
+async function sgReshuffle(){
+  const {l,g}=sgFind();
+  if(!g||sgMode==='written'||sgBusy||sgFilling)return;
+  if(g.questions.some(q=>q._mcLoading)){showToast('Wait for the current question to finish loading.');return;}
+  if(g.questions.some(q=>q.mc?.picked!==undefined)&&!confirm('Reshuffle this study guide test? Multiple-choice and True/False selections will be cleared. Written answers, teacher checks, suggested answers and chats stay.'))return;
+  const previous=sgQuestionOrder(g).map(i=>g.questions[i].id);
+  const prior=new Map();
+  g.questions.forEach(q=>{if(q.mc)prior.set(q.id,sgOptionOrder(g,q).slice());});
+  const now=new Date().toISOString();
+  sgShuffle={clientId:sgState.clientId,guideId:g.id,order:changedOrder(previous),options:new Map()};
+  g.questions.forEach(q=>{
+    if(!q.mc)return;
+    if(q.mc.picked!==undefined){delete q.mc.picked;q.updatedAt=now;}
+    if(q.mc.format==='tf'||q.mc.options.length<2)return;
+    const old=prior.get(q.id),order=changedOrder(old);
+    const i=order.indexOf(q.mc.correct);
+    if(i===old.indexOf(q.mc.correct)&&i>=0){const j=(i+1+Math.floor(Math.random()*(order.length-1)))%order.length;[order[i],order[j]]=[order[j],order[i]];}
+    sgShuffle.options.set(q.id,{signature:JSON.stringify([q.mc.options,q.mc.correct]),order});
+  });
+  sgState.idx=sgQuestionOrder(g)[0];sgState.review=false;
+  renderStudyGuideScreen();
+  try{await persistLectureObj(l);showToast('Study guide reshuffled. Written and teacher answers kept.');}
+  catch(e){showToast('Reshuffled, but saving selections failed: '+e.message);}
+}
 
 const SG_MC_SCHEMA = {
   type: 'OBJECT',
@@ -3390,6 +3442,7 @@ Rules:
 
 function openStudyGuide(clientId, guideId, idx = 0, mode = 'written') {
   sgMode = mode || 'written';
+  sgShuffle = null;
   sgState = { clientId, guideId, idx };
   navigateTo('sg');
   renderStudyGuideScreen();
@@ -3422,6 +3475,7 @@ document.addEventListener('click', (e) => {
     renderStudyGuideScreen();
     return;
   }
+  if (t.closest('#sgShuffleBtn')) { sgReshuffle(); return; }
   const sgOpt = t.closest('[data-sg-opt]');
   if (sgOpt) {
     const { l, q } = sgFind();
@@ -3472,21 +3526,23 @@ function renderStudyGuideScreen() {
   const { l, g, q } = sgFind();
   if (!l || !g || !q) { box.innerHTML = '<div class="card center"><p>Study guide not found.</p><button class="btn" data-go="guide">Back to Study Guide</button></div>'; return; }
   if (sgState.review) { renderReviewAll(l, g); return; }
-  const i = sgState.idx, total = g.questions.length;
+  const order = sgQuestionOrder(g), i = order.indexOf(sgState.idx), total = g.questions.length;
   const open = sgInfoOpen.has(sgQid(g, q));
 
   // Question navigation dots: reflects correct/incorrect in quiz modes, or answered in written mode
-  const dots = g.questions.map((x, k) => {
+  const dots = order.map((k, pos) => {
+    const x = g.questions[k];
     const isMcAnswered = x.mc && x.mc.picked !== undefined;
     const isMcCorrect = isMcAnswered && x.mc.picked === x.mc.correct;
     const cls = [
+      sgShuffleActive(g) ? (isMcAnswered ? (isMcCorrect ? 'ok' : 'rev') : '') :
       x.teacher === 'confirmed' ? 'ok' : x.teacher === 'revised' ? 'rev' :
       (sgMode !== 'written' && isMcAnswered) ? (isMcCorrect ? 'ok' : 'rev') :
       (x.myAnswer || '').trim() ? 'ans' : '',
-      k === i ? 'cur' : '',
+      k === sgState.idx ? 'cur' : '',
       (x.sa || (x.suggested || '').trim()) ? 'has-sa' : ''
     ].join(' ');
-    return `<button class="sg-dot ${cls}" data-sg-go="${k}" title="Question ${x.n}">${x.n}</button>`;
+    return `<button class="sg-dot ${cls}" data-sg-go="${k}" title="Worksheet question ${x.n}">${sgShuffleActive(g) ? pos+1 : x.n}</button>`;
   }).join('');
 
   // Auto-generate MC options on-demand if the student is in MC or Mixed mode
@@ -3533,11 +3589,12 @@ function renderStudyGuideScreen() {
         ${q.mc.format === 'tf' ? '⚖️ True or False:' : '🎯 Select the best answer:'}
       </div>
       <div class="sg-mc-options">
-        ${q.mc.options.map((opt, idx) => {
+        ${sgOptionOrder(g,q).map((idx, displayIdx) => {
+          const opt=q.mc.options[idx];
           let cls = '';
           if (answered && idx === q.mc.correct) cls = 'ok';
           else if (answered && idx === q.mc.picked) cls = 'no';
-          return `<button class="opt ${cls}" data-sg-opt="${idx}" ${answered ? 'disabled' : ''}><b>${q.mc.format === 'tf' ? '' : quizLetter(idx) + ') '}</b>${escText(opt)}</button>`;
+          return `<button class="opt ${cls}" data-sg-opt="${idx}" ${answered ? 'disabled' : ''}><b>${q.mc.format === 'tf' ? '' : quizLetter(displayIdx) + ') '}</b>${escText(opt)}</button>`;
         }).join('')}
       </div>
       ${answered ? `
@@ -3579,6 +3636,7 @@ function renderStudyGuideScreen() {
       <button class="say sm ${sgMode === 'written' ? 'on' : ''}" data-sg-mode="written">✍️ Written</button>
       <button class="say sm ${sgMode === 'mc' ? 'on' : ''}" data-sg-mode="mc">🎯 Multiple Choice</button>
       <button class="say sm ${sgMode === 'mixed' ? 'on' : ''}" data-sg-mode="mixed">🎲 Mixed (MC &amp; T/F)</button>
+      ${sgMode !== 'written' ? '<button class="say sm" id="sgShuffleBtn" title="Restart quiz with shuffled questions and multiple-choice answers">🔀 Reshuffle</button>' : ''}
     </div>
 
     <div class="quiz-layout">
@@ -4035,6 +4093,7 @@ async function sgStartOver() {
   [...sgInfoOpen].filter(k => k.startsWith(g.id + ':')).forEach(k => sgInfoOpen.delete(k));
   localStorage.setItem('ss_sg_info_open', JSON.stringify([...sgInfoOpen]));
   await persistLectureObj(l);
+  sgShuffle = null;
   sgState.idx = 0;
   sgState.review = false;
   renderStudyGuideScreen();
@@ -4528,9 +4587,9 @@ document.addEventListener('click', (e) => {
   const t = e.target;
   const go = t.closest('[data-sg-go]');
   if (go) { sgFlush(); sgState.idx = Number(go.dataset.sgGo); renderStudyGuideScreen(); return; }
-  if (t.closest('#sgPrevBtn')) { sgFlush(); sgState.idx--; renderStudyGuideScreen(); return; }
+  if (t.closest('#sgPrevBtn')) { sgFlush(); sgNavigateBy(-1); return; }
   if (t.closest('#sgPrintQBtn')) { sgFlush(); sgPrintQuestion(); return; }
-  if (t.closest('#sgNextBtn')) { sgFlush(); sgState.idx++; renderStudyGuideScreen(); return; }
+  if (t.closest('#sgNextBtn')) { sgFlush(); sgNavigateBy(1); return; }
   if (t.closest('#sgCheckBtn')) { sgAsk('check'); return; }
   if (t.closest('#sgHintBtn')) { sgAsk('hint'); return; }
   if (t.closest('#sgAskBtn')) { sgAsk('ask'); return; }
