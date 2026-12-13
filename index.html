@@ -3643,6 +3643,7 @@ function renderStudyGuideScreen() {
       <div class="card">
         <h3 style="font-size:16px"><span id="sgQText">${q.n}. ${applyBionic(escText(q.text))}</span> <button class="say btn-speak" data-target="sgQText">🔊</button></h3>
         
+        <div class="quiz-source-list" style="margin:8px 0 12px;flex-wrap:wrap"><button type="button" class="btn alt sm" data-open-source="${escSourceAttr(l.clientId)}" data-source-name="${escSourceAttr(g.name)}" title="View the original teacher worksheet and diagrams without leaving this question">📄 View Source Material</button>${getLectureSourceRows(l).filter(f => f.name !== g.name && isViewableSourceKind(f.kind)).map(f => sourceOpenButton(l, f, true)).join('')}</div>
         ${interactiveBody}
 
         <div class="sg-teacher" style="margin-top:14px">
